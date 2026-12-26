@@ -1026,7 +1026,12 @@ class Host:
         There is no inside view of either, and a health file that implied one
         would be the worst kind of green light."""
         now = time.time()
-        interfaces = list(getattr(RNS.Transport, "interfaces", []))
+        # LocalServer/LocalClientInterface is the local shared-instance IPC
+        # bridge, not a network uplink; RNS leaves LocalServerInterface.online
+        # False, so counting it makes every healthy node look one uplink down.
+        interfaces = [i for i in getattr(RNS.Transport, "interfaces", [])
+                      if type(i).__name__ not in
+                      ("LocalServerInterface", "LocalClientInterface")]
         online = [i for i in interfaces if getattr(i, "online", False)]
         try:
             free = shutil.disk_usage(self.data_dir).free

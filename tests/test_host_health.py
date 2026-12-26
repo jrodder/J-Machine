@@ -127,6 +127,28 @@ class Health(unittest.TestCase):
         self.assertIs(health["transport_configured"], True)
 
 
+    def test_local_shared_instance_is_not_counted_as_a_network_uplink(self):
+        import jhost.host as host_mod
+
+        class LocalServerInterface:
+            online = False
+
+        class LocalClientInterface:
+            online = False
+
+        class TCPInterface:
+            online = True
+
+        old = host_mod.RNS.Transport.interfaces
+        host_mod.RNS.Transport.interfaces = [
+            LocalServerInterface(), LocalClientInterface(), TCPInterface()]
+        self.addCleanup(setattr, host_mod.RNS.Transport, "interfaces", old)
+        h = self.host(PUBLIC)
+        health = h.readiness()
+        self.assertEqual((health["interfaces_total"],
+                          health["interfaces_online"]), (1, 1))
+        self.assertNotIn("uplinks down", " ".join(h._service()["faults"]))
+
     def test_the_activity_page_counters_reach_health(self):
         # Both halves, because the failure half is the point: RNS swallows a
         # handler that raises, so "nobody clicked it" and "it is broken" look
