@@ -11,10 +11,17 @@ import shutil
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 
 import RNS
 from LXMF import LXMessage, LXMRouter
+
+from zmach.io import Vocabulary
+from zmach.memory import Memory
+from zmach.storyfile import StoryFile
+from zmach.strings import read_custom_tables
 
 from . import guestbook
 from . import window
@@ -23,7 +30,7 @@ from .logs import LogFilter
 from .rollup import (DAYS_FILE, merge as merge_days, newest as newest_day,
                      read_days, write_days)
 from .probe import read_probe
-from .protocol import (DEST_JSON, PING, PING_ACK, FileSaveStore,
+from .protocol import (DEST_JSON, INPUT_CAP, PING, PING_ACK, FileSaveStore,
                        handle_message, ping_reply, player_stats, render_page,
                        render_stats, write_rns_config)
 
@@ -37,6 +44,67 @@ from .protocol import (DEST_JSON, PING, PING_ACK, FileSaveStore,
 # 3600 s is the fastest safe cadence; startup announce + the ~11 s
 # retransmit window cover initial discovery.
 DEFAULT_ANNOUNCE_INTERVAL = 60 * 60
+
+# A player has no reason to touch a fifth of the games in an hour; the
+# sweep/scraper identity in the Dec 2026 logs did all 31 in 13-30 min.  The
+# flood rule catches the same script when it parks on one game and loops.
+# ponytail: in-memory sliding window, resets on the 6h restart; persist if
+# a determined sweeper learns to stretch a pass across a restart.
+SWEEP_GAMES = 20
+SWEEP_WINDOW = 60 * 60
+FLOOD_TURNS = 300
+JUNK_TURNS = 30          # garbled/nonsense lines inside the window
+JUNK_RATIO = 0.8         # ... and at least this share of all messages
+BAN_FILE = "banned.txt"
+
+
+class SenderWatch:
+    """Per-sender recent-turn tracker used to auto-ban sweep/flood traffic.
+
+    Pure apart from the lock: a sender is banned once the same identity has
+    touched SWEEP_GAMES distinct games inside SWEEP_WINDOW, or has sent
+    FLOOD_TURNS messages inside it. Returns the reason string on the crossing
+    turn, so the caller can persist the ban and drop the message."""
+
+    def __init__(self, window=SWEEP_WINDOW, sweep_games=SWEEP_GAMES,
+                 flood=FLOOD_TURNS, junk_turns=JUNK_TURNS,
+                 junk_ratio=JUNK_RATIO):
+        self.window = window
+        self.sweep_games = sweep_games
+        self.flood = flood
+        self.junk_turns = junk_turns
+        self.junk_ratio = junk_ratio
+        self._events = {}               # sender -> deque[(t, game, junk)]
+        self._lock = threading.Lock()
+
+    def note(self, sender, game, junk=False, now=None):
+        now = time.time() if now is None else now
+        cutoff = now - self.window
+        with self._lock:
+            dq = self._events.setdefault(sender, deque())
+            dq.append((now, game, bool(junk)))
+            while dq and dq[0][0] < cutoff:
+                dq.popleft()
+            n = len(dq)
+            games = len({g for _, g, _ in dq})
+            bad = sum(1 for _, _, j in dq if j)
+            if len(self._events) > 4096:
+                for key in list(self._events):
+                    ev = self._events[key]
+                    while ev and ev[0][0] < cutoff:
+                        ev.popleft()
+                    if not ev:
+                        del self._events[key]
+            reason = None
+            if games >= self.sweep_games:
+                reason = f"sweep: {games} games in {int(self.window)}s"
+            elif n >= self.flood:
+                reason = f"flood: {n} messages in {int(self.window)}s"
+            elif bad >= self.junk_turns and bad >= self.junk_ratio * n:
+                reason = f"garbled input: {bad}/{n} lines in {int(self.window)}s"
+            if reason:
+                del self._events[sender]
+            return reason
 
 # Propagation poll cadence default: 5 min. A player whose client cannot build
 # a link to this host hands the turn to a propagation node instead -- that is
@@ -218,6 +286,11 @@ class Host:
         self.gb_log = self.data_dir / "guestbook.jsonl"
         self.gb_ban = self.data_dir / "guestbook-banned.txt"
         self.page_dest = None
+        self.ban_file = self.data_dir / BAN_FILE
+        self.ban_lock = threading.Lock()
+        self.banned_seen = set()
+        self.watch = SenderWatch()
+        self._vocabs = {}
 
     # ------------------------------------------------ lifecycle
     def start(self):
@@ -505,6 +578,81 @@ class Host:
         if state in OUTCOMES:
             self.stats[state] += 1
 
+    def _is_banned(self, sender):
+        """Read the operator denylist per message so adding/removing a line
+        takes effect without a restart. Comments and blank lines ignored."""
+        try:
+            lines = self.ban_file.read_text().splitlines()
+        except OSError:
+            return False
+        return sender in {ln.split("#", 1)[0].strip().lower()
+                          for ln in lines if ln.strip()}
+
+    def _ban_sender(self, sender, reason):
+        with self.ban_lock:
+            self.ban_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.ban_file, "a", encoding="utf-8") as f:
+                when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+                f.write(f"{sender}  # auto {when}: {reason}\n")
+        print(f"jhost: banned {sender} ({reason})", file=sys.stderr)
+
+    def _vocab(self, stem):
+        """Cached per-game dictionary for the content heuristic; None when the
+        story is unavailable/corrupt, in which case we do not judge its text."""
+        if stem in self._vocabs:
+            return self._vocabs[stem]
+        path = self.stories.get(stem)
+        vocab = None
+        if path is not None:
+            try:
+                story = StoryFile.load(str(path))
+                probe = SimpleNamespace(
+                    version=story.header.version, story=story,
+                    mem=Memory(story), fwords=story.header.fwords)
+                probe.zscii_extra, probe.alphabet = read_custom_tables(story)
+                words = Vocabulary(probe)
+                if words.map:
+                    vocab = words
+            except Exception:
+                vocab = None
+        self._vocabs[stem] = vocab
+        return vocab
+
+    def _junk_input(self, stem, content):
+        """True for text a Z-machine parser cannot plausibly accept: invalid
+        UTF-8, over the host cap, multiple non-empty lines, or a line whose
+        words are not in this story's dictionary. Creative but parseable
+        commands (and the host's own again/sign verbs) stay clean; empty lines
+        are the valid status/first-contact probe."""
+        if content is None:
+            return True
+        if content == "":
+            return False
+        text = content.strip()
+        if not text:
+            return False
+        if len(content) > INPUT_CAP:
+            return True
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        if len(lines) != 1:
+            return True
+        line = lines[0]
+        if line[:5].lower() == "sign:":
+            return False
+        vocab = self._vocab(stem)
+        if vocab is None:
+            return False
+        words = []
+        for _, word in vocab.split(line):
+            if word in vocab.seps:
+                continue
+            words.append(word.lower())
+        if not words:
+            return True
+        if words[0] == "again":
+            return False
+        return not all(w.isdigit() or vocab.lookup(w) for w in words)
+
     def _on_message(self, stem, msg):
         """One inbound message, from arrival to recorded outcome.
 
@@ -521,6 +669,12 @@ class Host:
                   f"({type(e).__name__}: {e}); ignored", file=sys.stderr)
             return
         short = sender[:guestbook.TAG]
+        if self._is_banned(sender):
+            if sender not in self.banned_seen:
+                self.banned_seen.add(sender)
+                print(f"jhost: ignoring banned sender {short}",
+                      file=sys.stderr)
+            return
         # A ping is answered before a record is opened, and opens none: no
         # ledger line, no session, no slot, no move counted. That is the design,
         # not an optimisation. An instrument that increments the numbers it
@@ -529,8 +683,10 @@ class Host:
         # self-reported health dot). The verb is matched exactly, never as a
         # prefix, so a player typing "ping the wizard" plays normally.
         try:
-            verb = (msg.content_as_string() or "").strip().lower()
+            content = msg.content_as_string()
+            verb = (content or "").strip().lower()
         except Exception:
+            content = None
             verb = ""
         if verb == PING:
             self._answer_ping(stem, msg)
@@ -542,6 +698,13 @@ class Host:
             # it cannot be faked from this side.
             self.stats["acks"] += 1
             self.stats["last_roundtrip_ok"] = time.time()
+            return
+        junk = self._junk_input(stem, content)
+        if content and content[:5].lower() == "sign:":
+            junk = False
+        reason = self.watch.note(sender, stem, junk=junk)
+        if reason:
+            self._ban_sender(sender, reason)
             return
         seq = self.ledger.open(stem, short)
         self.stats["inbound"] += 1

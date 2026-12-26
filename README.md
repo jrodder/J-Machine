@@ -400,6 +400,28 @@ Both files are plain and read per request, so moderating needs no restart:
 - `data/guestbook-banned.txt` — denylist: one destination hash per line, `#`
   comments allowed (only identified posters can be named).
 
+### Banning senders (operator)
+
+`data/banned.txt` is the LXMF sender denylist: one full 32-hex destination
+hash per line, `#` comments allowed. It is read per message, and a banned
+sender is dropped before any ledger line, save slot, game turn, ping or
+`sign:` work happens — add or remove a line with no restart.
+
+The host also auto-bans three patterns inside a sliding one-hour window:
+
+- **sweep** — touches 20 distinct games (the 31-address scraper pattern);
+- **flood** — sends 300 messages (a scripted loop on one game);
+- **garbled input** — sends 30 lines the Z-machine parser cannot accept, at
+  least 80% of that sender's messages in the window. A line is garbled when it
+  is over the 200-char cap, has multiple non-empty lines, or contains a word
+  missing from that game's own Z-machine dictionary. Creative but parseable
+  commands stay clean; an occasional typo or weird attempt cannot reach the
+  count or ratio, and empty `again`/`sign:` lines are excluded.
+
+The triggering message is dropped and the hash is appended to
+`data/banned.txt` with an `# auto ...` comment; remove the line to unban. The
+window lives in memory and resets on the 6-hour service recycle.
+
 To try it from a terminal: `python3 -m jclient browse <page-hash> --path
 /page/guestbook.mu --field message="hello"` (that is a micron submit, sent as
 `field_message` like the real clients do), or
