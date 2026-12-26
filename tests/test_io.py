@@ -150,6 +150,13 @@ class TestInputBuffer(unittest.TestCase):
         self.assertEqual(b.get(), 155)
         self.assertEqual(b.get(), 13)
 
+    def test_feed_never_narrows_unicode_to_ascii_or_controls(self):
+        b = InputBuffer()
+        b.feed("مرحبا")
+        self.assertEqual([b.get() for _ in range(5)], [63] * 5)
+        self.assertEqual(b.get(), 13)
+        self.assertTrue(b.empty)
+
 
 class TestVocabulary(unittest.TestCase):
     def setUp(self):

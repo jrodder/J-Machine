@@ -99,6 +99,9 @@ class TestStrings(unittest.TestCase):
         self.assertEqual(char_to_zscii("a"), ord("a"))
         self.assertEqual(char_to_zscii("ä"), 155)   # default table is not identity
         self.assertEqual(char_to_zscii("ß"), 161)
+        # unmappable Unicode/control chars become '?', never low-byte ASCII
+        for ch in ["م", "漢", "😀", "\x00", "\x08", "\x7f"]:
+            self.assertEqual(char_to_zscii(ch), 63, repr(ch))
 
 
 if __name__ == "__main__":

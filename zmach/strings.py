@@ -53,17 +53,20 @@ def zscii_to_char(code, extra=DEFAULT_ZSCII_EXTRA):
 
 
 def char_to_zscii(ch, extra=DEFAULT_ZSCII_EXTRA):
-    if ch == "\n":
+    if ch in ("\n", "\r"):
         return 13
     o = ord(ch)
-    if o < 0xA0:
+    if 32 <= o <= 126:                 # printable ASCII is ZSCII identity
         return o
     # the extra table is NOT an identity map (codepoint != ZSCII code):
-    # scan it (dork charToZscii semantics)
-    for i, c in enumerate(extra):
-        if c == ch:
+    # scan it (dork charToZscii semantics); a custom table cannot exceed
+    # the 155..251 ZSCII extra range.
+    for i, c in enumerate(extra[:_EXTRA_MAX - _EXTRA_MIN + 1]):
+        if c == ch and ch != "\x00":
             return _EXTRA_MIN + i
-    return o
+    # Unmappable/control codepoints must never narrow to a low byte: Arabic,
+    # CJK, emoji, etc. would otherwise collide with ZSCII controls/ASCII.
+    return 63                          # '?'
 
 
 def decode_text(mem, fwords, addr, extra=DEFAULT_ZSCII_EXTRA, alpha=None, wide=False,
